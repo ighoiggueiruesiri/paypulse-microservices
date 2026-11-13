@@ -6,6 +6,7 @@ const PUBLIC_ROUTES = new Set([
   'POST /api/auth/register',
   'POST /api/auth/login',
   'POST /api/auth/verify-otp',
+  'POST /api/auth/resend-otp',
   'POST /api/auth/refresh-token',
   'GET /api/payments/callback',            // the customer's browser returns here from Paystack
   'POST /api/payments/webhook/paystack',   // Paystack's server calls this (checked by HMAC signature instead)

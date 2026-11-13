@@ -76,6 +76,27 @@ async function verifyOtp({ email, otp }) {
   return { message: 'Email verified successfully' };
 }
 
+// Send a fresh code (the old one lasts 10 minutes). The reply is the same whether or not the
+// account exists, so this endpoint can't be used to discover which emails are registered.
+async function resendOtp({ email }) {
+  const user = await User.findOne({ email });
+  if (user && !user.isVerified) {
+    const otp = crypto.randomInt(100000, 999999).toString();
+    user.otp = otp;
+    user.otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await user.save();
+
+    await publishEvent(TOPICS.AUTH, 'otp.requested', {
+      userId: user._id.toString(),
+      email: user.email,
+      firstName: user.firstName,
+      otp,
+      purpose: 'email_verification',
+    });
+  }
+  return { message: 'If that account exists and is not verified yet, a new code has been sent' };
+}
+
 async function refreshToken(token) {
   try {
     const decoded = jwt.verify(token, env.REFRESH_SECRET);
@@ -88,4 +109,4 @@ async function refreshToken(token) {
   }
 }
 
-module.exports = { register, login, verifyOtp, refreshToken };
+module.exports = { register, login, verifyOtp, resendOtp, refreshToken };

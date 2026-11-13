@@ -36,7 +36,7 @@ app.use('/docs', swaggerUi.serve, swaggerUi.setup(null, {
 
 // ─── 3. Everything under /api: block internal paths, throttle sensitive routes, check the JWT ───
 app.use('/api', blockInternalPaths);
-app.use(['/api/auth/login', '/api/auth/register', '/api/auth/verify-otp'], authLimiter);
+app.use(['/api/auth/login', '/api/auth/register', '/api/auth/verify-otp', '/api/auth/resend-otp'], authLimiter);
 app.use('/api', verifyJwt);
 
 // ─── 4. Route to the right service (load balanced, with timeout and circuit breaker) ───

@@ -22,6 +22,8 @@ const otpSchema = Joi.object({
   otp: Joi.string().length(6).required(),
 });
 
+const resendSchema = Joi.object({ email: Joi.string().email().required() });
+
 const refreshSchema = Joi.object({ refreshToken: Joi.string().required() });
 
 router.post('/register', validate(registerSchema), async (req, res) => {
@@ -45,6 +47,15 @@ router.post('/login', validate(loginSchema), async (req, res) => {
 router.post('/verify-otp', validate(otpSchema), async (req, res) => {
   try {
     const result = await authService.verifyOtp(req.body);
+    res.json({ success: true, data: result });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/resend-otp', validate(resendSchema), async (req, res) => {
+  try {
+    const result = await authService.resendOtp(req.body);
     res.json({ success: true, data: result });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });

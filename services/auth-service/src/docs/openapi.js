@@ -46,6 +46,17 @@ module.exports = {
         },
       },
     },
+    '/api/auth/resend-otp': {
+      post: {
+        tags: ['Auth'], summary: 'Get a new verification code (the old one expires after 10 minutes)', security: publicRoute,
+        description: 'Always answers 200 with the same message, whether or not the email is registered, so it cannot be used to find out who has an account.',
+        requestBody: json(obj({ email: str('ada@example.com') }, ['email']), { email: 'ada@example.com' }),
+        responses: {
+          200: reply('Done', { success: true, data: { message: 'If that account exists and is not verified yet, a new code has been sent' } }),
+          400: standardErrors[400],
+        },
+      },
+    },
     '/api/auth/refresh-token': {
       post: {
         tags: ['Auth'], summary: 'Swap a refresh token for new tokens', security: publicRoute,
