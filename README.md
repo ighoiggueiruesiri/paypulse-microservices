@@ -1,0 +1,198 @@
+# PayPulse: a microservices learning project
+
+Four services behind one API Gateway, talking over HTTP and Apache Kafka.
+
+```
+Client (browser / Swagger / curl)
+        |
+   API Gateway :4000   (JWT check, rate limit, routing, circuit breaker, Swagger)
+        |
+  +-----+------------+--------------+------------------+
+  |                  |              |                  |
+Auth :4001     Payment :4002   Wallet :4003   Notification :4004
+                 |  ^              ^   |               ^
+         Paystack|  |HTTP (debit)  |   |               |
+                 v  +--------------+   |               |
+                                       v               |
+   Kafka topics:  auth-events  payment-events  wallet-events
+   Auth ----------publishes--> auth-events ------> Wallet, Notification
+   Payment -------publishes--> payment-events ----> Wallet, Notification
+   Wallet --------publishes--> wallet-events -----> Notification
+```
+
+## Money
+
+Everything is stored and moved in **kobo** (whole numbers, no rounding bugs). Every API response also shows the **naira** value next to it:
+
+```json
+{ "balance": 1250050, "balanceNaira": 12500.5, "currency": "NGN" }
+```
+
+## 1. Requirements
+
+- Node.js 18+ (20 or 22 recommended)
+- MongoDB running on `localhost:27017`
+- Docker (only for Kafka)
+
+## 2. Install (once)
+
+The `shared` folder is its own small package (it needs `kafkajs`), so install it first, then each service.
+
+```bash
+cd shared                        && npm install && cd ..
+cd services/auth-service         && cp .env.example .env && npm install && cd ../..
+cd services/payment-service      && cp .env.example .env && npm install && cd ../..
+cd services/wallet-service       && cp .env.example .env && npm install && cd ../..
+cd services/notification-service && cp .env.example .env && npm install && cd ../..
+cd gateway                       && cp .env.example .env && npm install && cd ..
+```
+
+Open `services/payment-service/.env` and put your Paystack **test** secret key in `PAYSTACK_SECRET_KEY` (see section 5). 
+
+## 3. Run
+
+```bash
+docker compose up -d            # Kafka
+```
+
+Then one terminal per service, **start all of them before registering a user** (Kafka consumers only see events published after they connect):
+
+```bash
+cd services/auth-service         && npm run dev
+cd services/payment-service      && npm run dev
+cd services/wallet-service       && npm run dev
+cd services/notification-service && npm run dev
+cd gateway                       && npm run dev
+```
+
+## 4. Try it in Swagger
+
+| Page | What it is |
+|---|---|
+| http://localhost:4000/docs | **Start here.** One page for the whole platform, through the gateway |
+| http://localhost:4001/docs | Auth Service only |
+| http://localhost:4002/docs | Payment Service only |
+| http://localhost:4003/docs | Wallet Service only |
+| http://localhost:4004/docs | Notification Service only |
+| http://localhost:4000/health | Health of the gateway and every service |
+
+1. `POST /api/auth/register`, then `POST /api/auth/login`.
+2. Copy `data.tokens.accessToken`, press **Authorize** (top right) and paste it.
+3. Call anything else.
+
+When you open a *service's* own `/docs` (ports 4001-4004) there is no gateway to log you in, so **Authorize** asks for `x-user-id` / `x-user-email` headers instead. Type any value.
+
+Emails are not really sent in development: the Notification Service prints an **Ethereal preview link** in its terminal for every email (including the signup OTP).
+
+## 5. Testing with Paystack (test mode)
+
+I could not run this against live Paystack from the sandbox this project was written in, so the Paystack-facing code is tested against a stub only. Work through these steps and you are the first real run.
+
+### A. Get your test key
+1. Paystack Dashboard: switch the toggle to **Test mode**.
+2. Settings -> **API Keys & Webhooks** -> copy the **Test Secret Key** (`sk_test_...`).
+3. Put it in `services/payment-service/.env`:
+   ```
+   PAYSTACK_SECRET_KEY=sk_test_xxxxxxxxxxxxxxxx
+   PAYSTACK_CALLBACK_URL=http://localhost:4000/api/payments/callback
+   ```
+4. Restart the Payment Service.
+
+### B. Pay (works on localhost, no tunnel needed)
+1. In Swagger (`localhost:4000/docs`) log in and Authorize.
+2. `POST /api/payments/initialize` with `{ "amount": 500000, "purpose": "wallet_funding" }` (that is ₦5,000; the response confirms `amountNaira: 5000`).
+3. Open `data.authorizationUrl` in your browser.
+4. Pay with Paystack's test card: **4084 0840 8408 4081**, any future expiry, CVV **408**. If Paystack asks for a PIN or OTP, use the values on Paystack's *Test Payments* page (https://paystack.com/docs/payments/test-payments/), which also lists cards for failures (for example 4084 0800 0067 1803, expiry 10/27, CVV 180).
+5. Paystack sends your browser to `/api/payments/callback`. You see a green **Payment successful** page. That call asks Paystack for the truth and publishes `payment.succeeded` to Kafka.
+6. Within a second or two the Wallet Service credits the wallet. Check `GET /api/wallet/balance`, then `GET /api/wallet/history`, then `GET /api/notifications`.
+
+If the browser step is awkward, call `GET /api/payments/verify/{reference}` in Swagger after paying. It does the same thing.
+
+### C. Webhooks (recommended: this is what protects you when the customer closes the tab)
+Paystack's servers must reach you, so you need a public URL:
+
+1. In `gateway/.env` set `TRUST_PROXY=1`, restart the gateway.
+2. `ngrok http 4000` (or any tunnel), copy the `https://xxxx.ngrok-free.app` URL.
+3. Dashboard (Test mode) -> Settings -> API Keys & Webhooks -> **Test Webhook URL**:
+   `https://xxxx.ngrok-free.app/api/payments/webhook/paystack` -> Save. (Test and live URLs are separate.)
+4. Make another payment. The Payment Service log shows the webhook arriving before or after the callback; either way the wallet is credited **once**.
+
+### D. Fake a signed webhook without Paystack
+```bash
+cd services/payment-service
+SK=sk_test_xxxxxxxxxxxxxxxx             # same as your .env
+cat > body.json <<'EOF'
+{"event":"charge.success","data":{"reference":"PAY-REPLACE-ME","amount":500000}}
+EOF
+SIG=$(openssl dgst -sha512 -hmac "$SK" body.json | awk '{print $NF}')
+curl -i http://localhost:4000/api/payments/webhook/paystack \
+  -H "Content-Type: application/json" -H "x-paystack-signature: $SIG" \
+  --data-binary @body.json
+```
+Use a real `reference` from `/initialize`. The service never trusts the webhook body alone: it calls Paystack's verify API before crediting anything, so a fake reference simply does nothing. A wrong signature returns `401`.
+
+### Troubleshooting
+| Symptom | Cause |
+|---|---|
+| `Paystack: Invalid key` | Wrong or missing `PAYSTACK_SECRET_KEY`; Payment Service not restarted |
+| `401 Invalid signature` on webhooks | Webhook signed with a different key than `.env` (test vs live mix-up) |
+| Paystack rejects the amount | Amount must be a whole number of **kobo**, minimum 10000 here (₦100) |
+| Paid, but balance still 0 | Wallet Service not running when the event was published, or Kafka down. Check the Wallet terminal |
+| No emails for an old user | Notification Service learns emails from `user.registered`; users created before it started have no contact |
+| Paystack page says transaction not found | Key from a different Paystack account/mode than the one that created the reference |
+
+## 6. Withdrawals (manual for now)
+
+`POST /api/wallet/withdraw` with `{ "amount": 500000, "bankName": "GTBank", "accountNumber": "0123456789", "accountName": "Ada Obi" }`:
+
+1. The amount is **taken out of the wallet immediately** (so it cannot be spent twice).
+2. A withdrawal record is saved as `pending_manual`.
+3. The response (`202`) contains a `manualPayment` block: who to pay, how much (kobo, naira and `₦5,000.00`), a reference, and the next steps. Real bank payout is not integrated yet.
+4. An **admin** pays the money by hand, then calls `PATCH /api/wallet/withdrawals/{reference}/complete`, or `.../reject` to return the money to the wallet.
+
+Make yourself an admin (users are `user` by default):
+```bash
+mongosh paypulse-auth --eval 'db.users.updateOne({email:"you@example.com"},{$set:{role:"admin"}})'
+```
+then log in again to get a token that carries the admin role.
+
+## 7. What the gateway does (and does not)
+
+| Concern | Status | Where |
+|---|---|---|
+| Routing | Done | `gateway/src/index.js`, `middleware/proxy.js` |
+| Authentication at the edge (JWT) | Done | `middleware/auth.js` |
+| Rate limiting | Done: global, plus strict on login/register/OTP | `middleware/rateLimit.js` |
+| Timeouts | Done: `REQUEST_TIMEOUT_MS`, returns 504 | `middleware/proxy.js` |
+| Circuit breaking | Done: per instance, closed / open / half-open | `lib/circuitBreaker.js` |
+| Load balancing | Done: round-robin over comma-separated URLs | `lib/balancer.js` |
+| Request correlation | Done: `x-request-id` created, forwarded, logged, returned | `middleware/requestId.js`, `shared/requestLogger.js` |
+| Aggregated health | Done: `GET /health` | `health.js` |
+| Blocking internal paths | Done: any `/internal/` path returns 404 | `middleware/security.js` |
+| CORS / security headers | Done: `CORS_ORIGINS`, helmet | `middleware/security.js` |
+| Header transformation | Done: strips spoofed `x-user-*`, injects the verified identity | `middleware/security.js`, `auth.js` |
+| One merged Swagger page | Done | `docs.js` |
+| Response caching | Not done on purpose | Balances and payment status must never be stale |
+| API keys / usage plans | Not done | Needed once outside companies call you |
+| Canary / weighted routing | Not done | Needs weights in the balancer |
+| mTLS | Not done | Normally done by the platform (service mesh / load balancer) |
+| Request / response body transformation | Not done | No consumer needs it yet |
+| Shared (Redis) rate-limit store | Not done | Counters are per gateway process |
+
+## 8. Project layout
+
+```
+paypulse/
+  docker-compose.yml          Kafka (KRaft mode, no Zookeeper)
+  shared/                     eventBus.js, topics.js, money.js, requestLogger.js, openapi.js (+ package.json)
+  gateway/src/                index.js, health.js, docs.js, config/, lib/, middleware/
+  services/
+    auth-service/             users, JWT, OTP
+    payment-service/          Paystack checkout, callback, webhook, wallet-pay
+    wallet-service/           balances, ledger, transfers, withdrawals
+    notification-service/     emails driven by Kafka events
+```
+
+Each service has `src/config`, `models`, `services` (business logic), `routes`, `docs/openapi.js`, and (where it listens to Kafka) `consumers`.
+
+The companion tutorial explains every file from scratch.

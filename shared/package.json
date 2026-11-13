@@ -1,0 +1,9 @@
+{
+  "name": "paypulse-shared",
+  "version": "1.0.0",
+  "description": "Code shared by every PayPulse service (Kafka helper, topic names, money helpers)",
+  "private": true,
+  "dependencies": {
+    "kafkajs": "^2.2.4"
+  }
+}
