@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const Withdrawal = require('../models/withdrawal.model');
 const walletService = require('./wallet.service');
 const { WalletError, safePublish, getBalance } = walletService;
@@ -16,18 +15,29 @@ function present(w) {
  *   2. a withdrawal record is saved with status "pending_manual",
  *   3. the response tells the caller a MANUAL payment is required.
  */
-async function requestWithdrawal({ userId, amount, bank, narration }) {
+async function requestWithdrawal({ userId, amount, bank, narration, idempotencyKey }) {
   if (amount < MIN_WITHDRAWAL_KOBO) {
     throw new WalletError(`Minimum withdrawal is ${formatNaira(MIN_WITHDRAWAL_KOBO)}`);
   }
 
-  const reference = `WDR-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  // Same user + same key = same withdrawal, so a double click can't hold the money twice.
+  const reference = `WDR-${userId}-${idempotencyKey}`;
 
   // Step 1: hold the money. Throws "Insufficient balance" if there isn't enough.
-  await walletService.debit({
+  const held = await walletService.debit({
     userId, amount, source: 'withdrawal', reference,
     description: `Withdrawal ${reference}`, silent: true,
   });
+
+  if (held.replay) {
+    if (held.entry.amount !== amount) {
+      throw new WalletError('This Idempotency-Key was already used for a different withdrawal. Use a new key.', 409);
+    }
+    const existing = await Withdrawal.findOne({ reference });
+    // The first request has taken the money but hasn't saved the record yet.
+    if (!existing) throw new WalletError('This withdrawal is still being processed. Retry in a moment with the same key.', 409);
+    return buildResponse(existing, await getBalance(userId), true);
+  }
 
   // Step 2: record the request. If this fails, give the money back.
   let withdrawal;
@@ -46,8 +56,14 @@ async function requestWithdrawal({ userId, amount, bank, narration }) {
   });
 
   // Step 3: tell the caller what happens next.
-  const balance = await getBalance(userId);
+  return buildResponse(withdrawal, await getBalance(userId), false);
+}
+
+// The same payload for a first request and for a repeated one (read back from the saved record).
+function buildResponse(withdrawal, balance, replay) {
+  const { reference, amount, bank, narration } = withdrawal;
   return {
+    replay,
     withdrawal: present(withdrawal),
     manualPayment: {
       required: true,

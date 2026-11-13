@@ -37,7 +37,7 @@ const securityHeaders = helmet({
 const corsPolicy = cors({
   origin: env.CORS_ORIGINS.includes('*') ? true : env.CORS_ORIGINS,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-request-id'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-request-id', 'Idempotency-Key'],
   exposedHeaders: ['x-request-id', 'RateLimit-Remaining', 'Retry-After'],
   maxAge: 600,
 });

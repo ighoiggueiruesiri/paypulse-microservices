@@ -19,6 +19,19 @@ const walletPaySchema = Joi.object({
   relatedEntity: Joi.string().max(100).required(),
 });
 
+// Money-moving requests carry an Idempotency-Key: one unique value per user action.
+function requireIdempotencyKey(req, res, next) {
+  const key = req.headers['idempotency-key'];
+  if (!key || !/^[A-Za-z0-9_-]{8,64}$/.test(key)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Idempotency-Key header is required: 8-64 characters (letters, digits, - or _). Use a new unique value for each new payment, and reuse it only when retrying the same one.',
+    });
+  }
+  req.idempotencyKey = key;
+  next();
+}
+
 function requireUser(req, res, next) {
   if (!req.headers['x-user-id']) {
     return res.status(401).json({ success: false, message: 'Missing user identity' });
@@ -91,17 +104,18 @@ router.post('/webhook/paystack', verifyPaystackWebhook, async (req, res) => {
 });
 
 // ─── Pay with wallet balance ───
-router.post('/wallet-pay', requireUser, validate(walletPaySchema), async (req, res) => {
+router.post('/wallet-pay', requireUser, requireIdempotencyKey, validate(walletPaySchema), async (req, res) => {
   try {
     const result = await paymentService.payWithWallet({
       userId: req.headers['x-user-id'],
       email: req.headers['x-user-email'],
       amount: req.body.amount,
       relatedEntity: req.body.relatedEntity,
+      idempotencyKey: req.idempotencyKey,
     });
     res.json({ success: true, data: result });
   } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
+    res.status(err.status || 400).json({ success: false, message: err.message });
   }
 });
 

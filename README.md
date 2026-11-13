@@ -31,39 +31,57 @@ Everything is stored and moved in **kobo** (whole numbers, no rounding bugs). Ev
 ## 1. Requirements
 
 - Node.js 18+ (20 or 22 recommended)
-- MongoDB running on `localhost:27017`
+- MongoDB: a local server on `localhost:27017`, or a free MongoDB Atlas cluster. For Atlas, put your connection string in each service's `MONGO_URI` in `.env` (one database name per service, for example `.../paypulse-auth`) and allow your IP in Atlas Network Access.
 - Docker (only for Kafka)
 
 ## 2. Install (once)
 
 The `shared` folder is its own small package (it needs `kafkajs`), so install it first, then each service.
 
-```bash
-cd shared                        && npm install && cd ..
-cd services/auth-service         && cp .env.example .env && npm install && cd ../..
-cd services/payment-service      && cp .env.example .env && npm install && cd ../..
-cd services/wallet-service       && cp .env.example .env && npm install && cd ../..
-cd services/notification-service && cp .env.example .env && npm install && cd ../..
-cd gateway                       && cp .env.example .env && npm install && cd ..
+All commands in this README are for **Windows PowerShell**. (PowerShell 5 has no `&&`, so `;` is used. `curl` in PowerShell is a different tool, so the real one is called `curl.exe`. In Command Prompt, `curl` is the real curl.)
+
+Run from the project root (the `paypulse` folder):
+
+```powershell
+Push-Location shared; npm install; Pop-Location
+foreach ($d in 'services\auth-service','services\payment-service','services\wallet-service','services\notification-service','gateway') {
+  Copy-Item "$d\.env.example" "$d\.env"
+  Push-Location $d; npm install; Pop-Location
+}
 ```
 
-Open `services/payment-service/.env` and put your Paystack **test** secret key in `PAYSTACK_SECRET_KEY` (see section 5). 
+Open `services/payment-service/.env` and put your Paystack **test** secret key in `PAYSTACK_SECRET_KEY` (see section 5).
 
 ## 3. Run
 
-```bash
-docker compose up -d            # Kafka
+```powershell
+docker compose up -d            # Kafka and Kafka UI
 ```
 
 Then one terminal per service, **start all of them before registering a user** (Kafka consumers only see events published after they connect):
 
-```bash
-cd services/auth-service         && npm run dev
-cd services/payment-service      && npm run dev
-cd services/wallet-service       && npm run dev
-cd services/notification-service && npm run dev
-cd gateway                       && npm run dev
+Open a new PowerShell window for each line (each starts in the `paypulse` folder):
+
+```powershell
+cd services\auth-service; npm run dev
+cd services\payment-service; npm run dev
+cd services\wallet-service; npm run dev
+cd services\notification-service; npm run dev
+cd gateway; npm run dev
 ```
+
+### Watching Kafka live
+
+Open **http://localhost:8080** (Kafka UI, started by `docker compose up -d`).
+
+- **Topics** -> `auth-events`, `payment-events`, `wallet-events` -> **Messages**: every event as JSON, newest first. Use the live/tail option on that tab to watch events arrive while you click in Swagger. (A topic only appears after its first event, so register a user first.)
+- **Consumers**: the groups `wallet-service-auth`, `wallet-service-payments`, `notification-service-*` etc. The **lag** column is how many events a service has not processed yet. It should sit at 0; if it climbs, that service is down or failing.
+
+Terminal alternative, no UI needed:
+```powershell
+docker exec -it paypulse-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic payment-events --from-beginning
+```
+Each service terminal also prints `Published <event> to <topic>` and what its consumers receive.
 
 ## 4. Try it in Swagger
 
@@ -82,7 +100,9 @@ cd gateway                       && npm run dev
 
 When you open a *service's* own `/docs` (ports 4001-4004) there is no gateway to log you in, so **Authorize** asks for `x-user-id` / `x-user-email` headers instead. Type any value.
 
-Emails are not really sent in development: the Notification Service prints an **Ethereal preview link** in its terminal for every email (including the signup OTP).
+Emails are not really sent in development: the Notification Service prints an **Ethereal preview link** in its terminal for every email (including the signup OTP). If the Ethereal mail server cannot be reached from your network, the whole email (with the OTP) is printed in that terminal instead, so you are never blocked. In production a missing SMTP server fails loudly.
+
+The OTP lasts 10 minutes. If it expired or you lost it, call `POST /api/auth/resend-otp` with `{ "email": "you@example.com" }`. It always answers `200`, even for an unknown email, so it cannot be used to discover who has an account.
 
 ## 5. Testing with Paystack (test mode)
 
@@ -118,16 +138,19 @@ Paystack's servers must reach you, so you need a public URL:
 4. Make another payment. The Payment Service log shows the webhook arriving before or after the callback; either way the wallet is credited **once**.
 
 ### D. Fake a signed webhook without Paystack
-```bash
-cd services/payment-service
-SK=sk_test_xxxxxxxxxxxxxxxx             # same as your .env
-cat > body.json <<'EOF'
-{"event":"charge.success","data":{"reference":"PAY-REPLACE-ME","amount":500000}}
-EOF
-SIG=$(openssl dgst -sha512 -hmac "$SK" body.json | awk '{print $NF}')
-curl -i http://localhost:4000/api/payments/webhook/paystack \
-  -H "Content-Type: application/json" -H "x-paystack-signature: $SIG" \
-  --data-binary @body.json
+```powershell
+$SK = 'sk_test_xxxxxxxxxxxxxxxx'          # same as your .env
+$body = '{"event":"charge.success","data":{"reference":"PAY-REPLACE-ME","amount":500000}}'
+
+# save the exact bytes (no extra newline, no BOM)
+[IO.File]::WriteAllText("$PWD\body.json", $body)
+
+# HMAC-SHA512 of those bytes, keyed with your secret, as lowercase hex
+$hmac = New-Object System.Security.Cryptography.HMACSHA512
+$hmac.Key = [Text.Encoding]::UTF8.GetBytes($SK)
+$SIG = ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))) -replace '-','').ToLower()
+
+curl.exe -i http://localhost:4000/api/payments/webhook/paystack -H "Content-Type: application/json" -H "x-paystack-signature: $SIG" --data-binary "@body.json"
 ```
 Use a real `reference` from `/initialize`. The service never trusts the webhook body alone: it calls Paystack's verify API before crediting anything, so a fake reference simply does nothing. A wrong signature returns `401`.
 
@@ -151,10 +174,32 @@ Use a real `reference` from `/initialize`. The service never trusts the webhook 
 4. An **admin** pays the money by hand, then calls `PATCH /api/wallet/withdrawals/{reference}/complete`, or `.../reject` to return the money to the wallet.
 
 Make yourself an admin (users are `user` by default):
-```bash
-mongosh paypulse-auth --eval 'db.users.updateOne({email:"you@example.com"},{$set:{role:"admin"}})'
+```powershell
+mongosh "YOUR_ATLAS_CONNECTION_STRING" --eval "db.getSiblingDB('paypulse-auth').users.updateOne({email:'you@example.com'},{`$set:{role:'admin'}})"
 ```
+(or just edit the user's `role` field in the Atlas web page: Browse Collections -> `paypulse-auth` -> `users`)
 then log in again to get a token that carries the admin role.
+
+## 6b. Double-click safety: the Idempotency-Key header
+
+`POST /api/wallet/transfer`, `POST /api/wallet/withdraw` and `POST /api/payments/wallet-pay` **require** an `Idempotency-Key` header: 8 to 64 characters (letters, digits, `-`, `_`), one value per user action.
+
+```powershell
+curl.exe -X POST http://localhost:4000/api/wallet/transfer `
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" `
+  -H "Idempotency-Key: transfer-0001" `
+  -d '{\"toUserId\":\"PASTE_ID\",\"amount\":100000}'
+```
+(`$TOKEN = "<your accessToken>"` first. The backtick at the end of a line continues the command; the `\"` escapes are needed for `curl.exe` in PowerShell.)
+
+| You send | You get |
+|---|---|
+| a new key | the money moves once |
+| the same key again (double click, retry) | the first result again, `"replay": true`, no second movement |
+| the same key with a different amount or recipient | `409` |
+| no key | `400` |
+
+A retry after a timeout must reuse the **same** key. `POST /api/payments/initialize` has no key on purpose: it only opens a Paystack checkout and moves no money. Paystack confirmations, the Kafka wallet credit, admin complete/reject and notifications are protected by unique references and atomic status claims instead.
 
 ## 7. What the gateway does (and does not)
 
@@ -162,7 +207,7 @@ then log in again to get a token that carries the admin role.
 |---|---|---|
 | Routing | Done | `gateway/src/index.js`, `middleware/proxy.js` |
 | Authentication at the edge (JWT) | Done | `middleware/auth.js` |
-| Rate limiting | Done: global, plus strict on login/register/OTP | `middleware/rateLimit.js` |
+| Rate limiting | Done: global, plus strict on login/register/verify-otp/resend-otp | `middleware/rateLimit.js` |
 | Timeouts | Done: `REQUEST_TIMEOUT_MS`, returns 504 | `middleware/proxy.js` |
 | Circuit breaking | Done: per instance, closed / open / half-open | `lib/circuitBreaker.js` |
 | Load balancing | Done: round-robin over comma-separated URLs | `lib/balancer.js` |

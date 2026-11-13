@@ -126,34 +126,68 @@ async function handlePaystackWebhook(eventData) {
   await verify(reference);
 }
 
-async function payWithWallet({ userId, email, amount, relatedEntity }) {
-  const reference = generateReference();
+class PaymentError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
 
-  const txn = await PaymentTransaction.create({
-    userId, reference, provider: 'wallet', purpose: 'order_payment', amount,
-    customerEmail: email || 'unknown@paypulse.local', metadata: { relatedEntity },
-  });
+/**
+ * Pay from the wallet balance. Needs an idempotency key (one per user action), so a double
+ * click or a retry can never charge twice:
+ *   - same user + same key  = same payment (the reference is built from them)
+ *   - the wallet's own ledger refuses a reference it has already processed
+ *   - only ONE request can flip the record pending -> success, so the event is published once
+ */
+async function payWithWallet({ userId, email, amount, relatedEntity, idempotencyKey }) {
+  const reference = `PAY-${userId}-${idempotencyKey}`;
+
+  let txn;
+  let created = true;
+  try {
+    txn = await PaymentTransaction.create({
+      userId, reference, provider: 'wallet', purpose: 'order_payment', amount,
+      customerEmail: email || 'unknown@paypulse.local', metadata: { relatedEntity },
+    });
+  } catch (err) {
+    if (err.code !== 11000) throw err;
+    // We have seen this key before.
+    created = false;
+    txn = await PaymentTransaction.findOne({ reference });
+    if (txn.amount !== amount || (txn.metadata && txn.metadata.relatedEntity !== relatedEntity)) {
+      throw new PaymentError('This Idempotency-Key was already used for a different payment. Use a new key.', 409);
+    }
+    if (txn.status === 'success') return { status: 'success', replay: true, transaction: present(txn) };
+    if (txn.status === 'failed') {
+      throw new PaymentError(`${txn.failureReason || 'Payment failed'} (this key already failed; use a new Idempotency-Key to try again)`, 400);
+    }
+    // still pending: the first request may have died half way. Fall through and finish it.
+  }
 
   try {
     // Synchronous call: we need the answer NOW (is there enough money?).
+    // Safe to repeat: the wallet skips a reference it has already processed.
     await walletClient.debitForOrder({
       userId, amount, reference, description: `Payment for ${relatedEntity}`,
     });
   } catch (err) {
-    txn.status = 'failed';
-    txn.failureReason = err.response?.data?.message || err.message;
-    await txn.save();
-    throw new Error(txn.failureReason);
+    if (!err.response) {
+      // Timeout or network error: we do NOT know if the wallet took the money. Don't say "failed".
+      throw new PaymentError('Could not confirm the payment with the wallet. Do not pay again: retry the SAME request with the SAME Idempotency-Key.', 502);
+    }
+    const reason = err.response.data?.message || err.message;
+    if (!created) throw new PaymentError('This payment is still being processed. Retry shortly with the same Idempotency-Key.', 409);
+    await PaymentTransaction.updateOne({ reference, status: 'pending' }, { status: 'failed', failureReason: reason });
+    throw new PaymentError(reason, 400);
   }
 
-  txn.status = 'success';
-  await txn.save();
-
-  await publishEvent(TOPICS.PAYMENTS, 'payment.succeeded', {
-    userId, amount, reference, purpose: txn.purpose, provider: 'wallet',
-  });
-
-  return { status: 'success', transaction: present(txn) };
+  // Only the request that wins this switch publishes the event.
+  const won = await PaymentTransaction.findOneAndUpdate({ reference, status: 'pending' }, { status: 'success' }, { new: true });
+  if (won) {
+    await publishEvent(TOPICS.PAYMENTS, 'payment.succeeded', {
+      userId, amount, reference, purpose: won.purpose, provider: 'wallet',
+    });
+  }
+  const finalTxn = won || (await PaymentTransaction.findOne({ reference }));
+  return { status: 'success', replay: !created, transaction: present(finalTxn) };
 }
 
 async function getMyTransactions(userId, page = 1, limit = 20) {
@@ -165,4 +199,4 @@ async function getMyTransactions(userId, page = 1, limit = 20) {
   return { transactions: items.map(present), total, page, pages: Math.ceil(total / limit) };
 }
 
-module.exports = { initialize, verify, handlePaystackWebhook, payWithWallet, getMyTransactions };
+module.exports = { initialize, verify, handlePaystackWebhook, payWithWallet, getMyTransactions, PaymentError };

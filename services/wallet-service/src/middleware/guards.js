@@ -42,4 +42,18 @@ function validate(schema) {
   };
 }
 
-module.exports = { requireUser, requireAdmin, internalOnly, validate, Joi };
+// Money-moving requests must carry an Idempotency-Key header: one unique value per user action
+// (e.g. a UUID made when the form opens). Sending the same key again never moves money twice.
+function requireIdempotencyKey(req, res, next) {
+  const key = req.headers['idempotency-key'];
+  if (!key || !/^[A-Za-z0-9_-]{8,64}$/.test(key)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Idempotency-Key header is required: 8-64 characters (letters, digits, - or _). Use a new unique value for each new transfer or withdrawal, and reuse it only when retrying the same one.',
+    });
+  }
+  req.idempotencyKey = key;
+  next();
+}
+
+module.exports = { requireUser, requireAdmin, internalOnly, requireIdempotencyKey, validate, Joi };

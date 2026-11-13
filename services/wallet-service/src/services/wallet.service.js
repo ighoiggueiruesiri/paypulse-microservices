@@ -117,21 +117,35 @@ const debit = (args) => applyMovement({ ...args, type: 'debit' });
 
 // Send money from one wallet to another: debit sender, credit receiver.
 // If the credit fails, the sender is refunded.
-async function transfer({ fromUserId, toUserId, amount, description }) {
+async function transfer({ fromUserId, toUserId, amount, description, idempotencyKey }) {
   if (fromUserId === toUserId) throw new WalletError('You cannot transfer to yourself');
 
   const receiver = await Wallet.findOne({ userId: toUserId });
   if (!receiver) throw new WalletError('Recipient wallet not found', 404);
 
-  const transferGroupId = `TRF-${Date.now()}-${randomId()}`;
+  // Same user + same key = same transfer. A double click or a retry lands on the same references.
+  const transferGroupId = `TRF-${fromUserId}-${idempotencyKey}`;
 
   const sent = await debit({
     userId: fromUserId, amount, source: 'transfer',
     reference: `${transferGroupId}-D`, transferGroupId,
     description: description || `Transfer to ${toUserId}`,
+    metadata: { toUserId },
   });
 
+  if (sent.replay) {
+    // The key was used before. It must be for the very same transfer, otherwise it's a client mistake.
+    if (sent.entry.amount !== amount || (sent.entry.metadata && sent.entry.metadata.toUserId !== toUserId)) {
+      throw new WalletError('This Idempotency-Key was already used for a different transfer. Use a new key.', 409);
+    }
+    // The first attempt was already undone, so don't pay the receiver now.
+    if (await findReplay(`${transferGroupId}-R`)) {
+      throw new WalletError('Transfer failed and was reversed', 500);
+    }
+  }
+
   try {
+    // Safe to run again on a replay: a reference that already exists is skipped.
     await credit({
       userId: toUserId, amount, source: 'transfer',
       reference: `${transferGroupId}-C`, transferGroupId,
@@ -146,7 +160,7 @@ async function transfer({ fromUserId, toUserId, amount, description }) {
     throw new WalletError('Transfer failed and was reversed', 500);
   }
 
-  return { transferGroupId, senderBalance: sent.balance };
+  return { transferGroupId, senderBalance: sent.balance, replay: sent.replay };
 }
 
 // Undo an earlier debit (used by the Payment Service if an order fails after paying).

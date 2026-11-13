@@ -37,10 +37,12 @@ module.exports = {
     '/api/wallet/transfer': {
       post: {
         tags: ['Wallet'], summary: 'Send money to another user\'s wallet', security: asUser,
+        parameters: [{ name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string', minLength: 8, maxLength: 64, example: 'a3f1c9d2-7b4e-4c1a-9e55-0d2f6b8a1c77' }, description: 'One unique value per user action (a UUID made when the form opens). Send the SAME value to retry the same request: the money moves once and you get the original result back. Use a NEW value for a new request.' }],
         requestBody: json(obj({ toUserId: str('665f1c2e9b1d8a0099999999'), amount: int(100000, 'kobo (100000 = ₦1,000)'), description: str('Lunch') }, ['toUserId', 'amount']), { toUserId: '665f1c2e9b1d8a0099999999', amount: 100000, description: 'Lunch' }),
         responses: {
           200: reply('Transferred', { success: true, message: 'Transfer successful', data: { transferGroupId: 'TRF-1731-ab12cd34', amount: 100000, amountNaira: 1000, newBalance: 400000, newBalanceNaira: 4000 } }),
-          400: reply('Insufficient balance', { success: false, message: 'Insufficient balance' }),
+          400: reply('Insufficient balance, or missing Idempotency-Key', { success: false, message: 'Insufficient balance' }),
+          409: reply('Key already used for a different transfer', { success: false, message: 'This Idempotency-Key was already used for a different transfer. Use a new key.' }),
           404: reply('Recipient has no wallet', { success: false, message: 'Recipient wallet not found' }),
         },
       },
@@ -48,6 +50,7 @@ module.exports = {
     '/api/wallet/withdraw': {
       post: {
         tags: ['Withdrawals'], summary: 'Request a withdrawal (manual payout for now)', security: asUser,
+        parameters: [{ name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string', minLength: 8, maxLength: 64, example: 'a3f1c9d2-7b4e-4c1a-9e55-0d2f6b8a1c77' }, description: 'One unique value per user action (a UUID made when the form opens). Send the SAME value to retry the same request: the money moves once and you get the original result back. Use a NEW value for a new request.' }],
         description: 'Automated bank payout is **not integrated yet**. The amount is taken out of the wallet immediately and the response contains a `manualPayment` block telling operations exactly what to pay. Minimum ₦100.',
         requestBody: json(
           obj({ amount: int(500000, 'kobo (500000 = ₦5,000)'), bankName: str('GTBank'), accountNumber: str('0123456789', '10 digits'), accountName: str('Ada Obi'), narration: str('Rent') }, ['amount', 'bankName', 'accountNumber', 'accountName']),

@@ -1,7 +1,7 @@
 const express = require('express');
 const walletService = require('../services/wallet.service');
 const withdrawalService = require('../services/withdrawal.service');
-const { requireUser, requireAdmin, internalOnly, validate, Joi } = require('../middleware/guards');
+const { requireUser, requireAdmin, internalOnly, requireIdempotencyKey, validate, Joi } = require('../middleware/guards');
 const { withNaira } = require('../../../../shared/money');
 
 const router = express.Router();
@@ -65,17 +65,17 @@ router.get('/history', requireUser, async (req, res) => {
   } catch (err) { fail(res, err); }
 });
 
-router.post('/transfer', requireUser, validate(transferSchema), async (req, res) => {
+router.post('/transfer', requireUser, requireIdempotencyKey, validate(transferSchema), async (req, res) => {
   try {
     const { toUserId, amount, description } = req.body;
     const result = await walletService.transfer({
-      fromUserId: req.headers['x-user-id'], toUserId, amount, description,
+      fromUserId: req.headers['x-user-id'], toUserId, amount, description, idempotencyKey: req.idempotencyKey,
     });
     res.json({
       success: true,
-      message: 'Transfer successful',
+      message: result.replay ? 'Transfer already processed (duplicate request ignored)' : 'Transfer successful',
       data: withNaira(
-        { transferGroupId: result.transferGroupId, amount, newBalance: result.senderBalance },
+        { transferGroupId: result.transferGroupId, amount, newBalance: result.senderBalance, replay: result.replay },
         ['amount', 'newBalance']
       ),
     });
@@ -83,7 +83,7 @@ router.post('/transfer', requireUser, validate(transferSchema), async (req, res)
 });
 
 // Withdrawal: manual payout for now (see withdrawal.service.js)
-router.post('/withdraw', requireUser, validate(withdrawSchema), async (req, res) => {
+router.post('/withdraw', requireUser, requireIdempotencyKey, validate(withdrawSchema), async (req, res) => {
   try {
     const { amount, bankName, accountNumber, accountName, narration } = req.body;
     const data = await withdrawalService.requestWithdrawal({
@@ -91,6 +91,7 @@ router.post('/withdraw', requireUser, validate(withdrawSchema), async (req, res)
       amount,
       bank: { bankName, accountNumber, accountName },
       narration,
+      idempotencyKey: req.idempotencyKey,
     });
     res.status(202).json({
       success: true,

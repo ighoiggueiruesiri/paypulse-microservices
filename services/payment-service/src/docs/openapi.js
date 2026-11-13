@@ -59,11 +59,14 @@ module.exports = {
     '/api/payments/wallet-pay': {
       post: {
         tags: ['Payments'], summary: 'Pay for something from the wallet balance', security: asUser,
-        description: 'Calls the Wallet Service over HTTP and waits for the answer (we need to know immediately if there is enough money).',
+        description: 'Calls the Wallet Service over HTTP and waits for the answer (we need to know immediately if there is enough money). Send the SAME `Idempotency-Key` to retry safely: you are charged once and get the original result back with `replay: true`.',
+        parameters: [{ name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string', minLength: 8, maxLength: 64, example: 'order-42-pay-0001' }, description: 'One unique value per payment attempt (a UUID made when the checkout opens). Reuse it only to retry the same payment. Use a NEW value for a new payment, or after a failed one.' }],
         requestBody: json(obj({ amount: int(250000, 'kobo (250000 = ₦2,500)'), relatedEntity: str('order-42') }, ['amount', 'relatedEntity']), { amount: 250000, relatedEntity: 'order-42' }),
         responses: {
           200: reply('Paid', { success: true, data: { status: 'success', transaction: { ...txn, provider: 'wallet', purpose: 'order_payment', amount: 250000, amountNaira: 2500 } } }),
-          400: reply('Not enough balance', { success: false, message: 'Insufficient balance' }),
+          400: reply('Not enough balance, or missing Idempotency-Key', { success: false, message: 'Insufficient balance' }),
+          409: reply('Key used for a different payment, or still processing', { success: false, message: 'This Idempotency-Key was already used for a different payment. Use a new key.' }),
+          502: reply('Wallet did not answer: retry with the same key', { success: false, message: 'Could not confirm the payment with the wallet. Do not pay again: retry the SAME request with the SAME Idempotency-Key.' }),
         },
       },
     },
