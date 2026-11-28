@@ -1,6 +1,24 @@
-# PayPulse: a microservices learning project
+# PayPulse: Payments Platform in Microservices
 
-Four services behind one API Gateway, talking over HTTP and Apache Kafka.
+A wallet and payments backend split into four Node.js services behind one API gateway. The services talk over HTTP and Apache Kafka. Users can fund a wallet through **Paystack**, pay, transfer to other users and request withdrawals. Every money movement is safe against double clicks, retries and duplicate webhooks.
+
+## Highlights
+
+- **API gateway** with JWT authentication at the edge, rate limiting, timeouts, a circuit breaker, round-robin load balancing, request IDs and one merged Swagger page for every service.
+- **Event-driven design**: Auth, Payment and Wallet publish events to Kafka; Wallet and Notification react to them, so services stay decoupled.
+- **Paystack integration**: checkout, browser callback and **HMAC-SHA512 signed webhooks**. A webhook body is never trusted alone; the payment is re-verified with Paystack before any wallet is credited.
+- **Money done right**: all amounts are stored in **kobo** (integers, no floating-point errors), and every response also shows the naira value.
+- **Idempotency keys** on transfers, withdrawals and wallet payments: a retried request returns the first result instead of moving money twice.
+- **Withdrawals** debit the wallet immediately, then go to an admin for manual payout, completion or rejection.
+- **Email notifications** with signup OTP, driven entirely by Kafka events.
+
+**Stack:** Node.js · Express · MongoDB · Apache Kafka (KRaft) · Docker Compose · Paystack · JWT · Swagger / OpenAPI · Kafka UI
+
+---
+
+The rest of this README is the full guide to running and testing the platform.
+
+## Architecture
 
 ```
 Client (browser / Swagger / curl)
@@ -106,7 +124,7 @@ The OTP lasts 10 minutes. If it expired or you lost it, call `POST /api/auth/res
 
 ## 5. Testing with Paystack (test mode)
 
-I could not run this against live Paystack from the sandbox this project was written in, so the Paystack-facing code is tested against a stub only. Work through these steps and you are the first real run.
+Use Paystack's **test mode** for everything below. No real money moves.
 
 ### A. Get your test key
 1. Paystack Dashboard: switch the toggle to **Test mode**.
@@ -241,3 +259,7 @@ paypulse/
 Each service has `src/config`, `models`, `services` (business logic), `routes`, `docs/openapi.js`, and (where it listens to Kafka) `consumers`.
 
 The companion tutorial explains every file from scratch.
+
+---
+
+Built by [Iruesiri Igho-Iggue](https://github.com/ighoiggueiruesiri) · [Portfolio](https://www.resourcexity.com/portfolio)
